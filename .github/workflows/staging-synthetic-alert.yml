@@ -1,0 +1,197 @@
+name: Staging Synthetic Alert Delivery
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_policy_sha256:
+        description: SHA-256 of infra/observability/staging-synthetic-alert-policy.json
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: staging-synthetic-alert-delivery
+  cancel-in-progress: false
+
+env:
+  POLICY_PATH: infra/observability/staging-synthetic-alert-policy.json
+  PROJECT_ID: toca-mcp-next-staging
+  PROJECT_NUMBER: '729069789107'
+  PRODUCTION_PROJECT_ID: toca-mcp-production
+  PRODUCTION_PROJECT_NUMBER: '990081828836'
+  STAGING_WIF: projects/729069789107/locations/global/workloadIdentityPools/github-staging/providers/github-toca-mcp-staging
+  STAGING_OPERATOR_SA: toca-next-stg-deployer@toca-mcp-next-staging.iam.gserviceaccount.com
+  SYNTHETIC_LOG_ID: toca-staging-reliability-synthetic
+  SYNTHETIC_MARKER: TOCA_STAGING_RELIABILITY_SYNTHETIC_V1
+
+jobs:
+  fire:
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 25
+    steps:
+      - name: Checkout exact main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify synthetic alert staging-only boundary
+        shell: bash
+        env:
+          EXPECTED_POLICY_SHA256: ${{ inputs.expected_policy_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = 'luizanunciostoca/toca-mcp-server'
+          test "$GITHUB_REF" = 'refs/heads/main'
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$PROJECT_ID" = 'toca-mcp-next-staging'
+          test "$PROJECT_NUMBER" = '729069789107'
+          test "$PROJECT_ID" != "$PRODUCTION_PROJECT_ID"
+          test "$PROJECT_NUMBER" != "$PRODUCTION_PROJECT_NUMBER"
+          [[ "$STAGING_WIF" == projects/${PROJECT_NUMBER}/* ]]
+          [[ "$STAGING_OPERATOR_SA" == *@${PROJECT_ID}.iam.gserviceaccount.com ]]
+          ACTUAL_POLICY_SHA256="$(sha256sum "$POLICY_PATH" | awk '{print $1}')"
+          test "$ACTUAL_POLICY_SHA256" = "$EXPECTED_POLICY_SHA256"
+          jq -e '
+            .version == 1 and
+            .operation == "staging-synthetic-alert-delivery-readback" and
+            .projectId == "toca-mcp-next-staging" and
+            .projectNumber == "729069789107" and
+            .productionProjectId == "toca-mcp-production" and
+            .productionProjectNumber == "990081828836" and
+            .executionEnvironment == "staging" and
+            .operatorServiceAccount == "toca-next-stg-deployer@toca-mcp-next-staging.iam.gserviceaccount.com" and
+            .requiredIamRoles == ["roles/logging.logWriter","roles/logging.viewer","roles/logging.configWriter","roles/monitoring.alertPolicyEditor"] and
+            .notificationChannels.requiredEnabledCount == 2 and
+            .notificationChannels.requiredFamilies == ["email","webhook_tokenauth"] and
+            .syntheticSignal.logId == "toca-staging-reliability-synthetic" and
+            .syntheticSignal.marker == "TOCA_STAGING_RELIABILITY_SYNTHETIC_V1" and
+            .syntheticSignal.autoCloseSeconds == 1800 and
+            .syntheticSignal.notificationRateLimitSeconds == 300 and
+            .forbid.productionMutation == true and
+            .forbid.providerMutation == true and
+            .forbid.databaseMutation == true and
+            .forbid.backupMutation == true and
+            .forbid.drRestore == true and
+            .forbid.trafficMutation == true and
+            .forbid.cloudRunMutation == true and
+            .forbid.secretMutation == true and
+            .forbid.serviceAccountKey == true and
+            .forbid.projectOwner == true and
+            .forbid.projectEditor == true
+          ' "$POLICY_PATH" >/dev/null
+          echo 'STAGING_SYNTHETIC_POLICY_BOUNDARY=PASS'
+
+      - name: Authenticate isolated staging operator only
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        with:
+          workload_identity_provider: ${{ env.STAGING_WIF }}
+          service_account: ${{ env.STAGING_OPERATOR_SA }}
+
+      - name: Setup gcloud
+        uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
+
+      - name: Verify staging operator capabilities and notification channels
+        id: channels
+        shell: bash
+        run: |
+          set -euo pipefail
+          ACTIVE_ACCOUNT="$(gcloud auth list --filter=status:ACTIVE --format='value(account)' | head -n1)"
+          test "$ACTIVE_ACCOUNT" = "$STAGING_OPERATOR_SA"
+          test "$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')" = "$PROJECT_NUMBER"
+          TOKEN="$(gcloud auth print-access-token)"
+          cat >/tmp/synthetic-permissions.json <<'JSON'
+          {"permissions":["logging.logEntries.create","logging.logEntries.list","logging.logMetrics.create","logging.logMetrics.get","logging.logMetrics.update","monitoring.alertPolicies.create","monitoring.alertPolicies.get","monitoring.alertPolicies.list","monitoring.alertPolicies.update","monitoring.notificationChannels.list"]}
+          JSON
+          PERMISSIONS_HTTP="$(curl --silent --show-error --output /tmp/synthetic-granted.json --write-out '%{http_code}' -X POST -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' --data-binary @/tmp/synthetic-permissions.json "https://cloudresourcemanager.googleapis.com/v1/projects/${PROJECT_ID}:testIamPermissions")"
+          test "$PERMISSIONS_HTTP" = 200
+          jq -e '
+            (.permissions // []) as $p |
+            ["logging.logEntries.create","logging.logEntries.list","logging.logMetrics.create","logging.logMetrics.get","logging.logMetrics.update","monitoring.alertPolicies.create","monitoring.alertPolicies.get","monitoring.alertPolicies.list","monitoring.alertPolicies.update","monitoring.notificationChannels.list"] |
+            all(. as $required | $p | index($required) != null)
+          ' /tmp/synthetic-granted.json >/dev/null
+          curl --fail --silent --show-error -H "Authorization: Bearer ${TOKEN}" "https://monitoring.googleapis.com/v3/projects/${PROJECT_ID}/notificationChannels?pageSize=100" > /tmp/channels.json
+          unset TOKEN
+          jq -e '[.notificationChannels[]? | select(.enabled==true and .userLabels.toca_managed=="staging_reliability")] | length >= 2' /tmp/channels.json >/dev/null
+          jq -e '[.notificationChannels[]? | select(.enabled==true and .userLabels.toca_managed=="staging_reliability") | .type] | unique | sort == ["email","webhook_tokenauth"]' /tmp/channels.json >/dev/null
+          EMAIL_CHANNEL="$(jq -r 'first(.notificationChannels[]? | select(.enabled==true and .type=="email" and .userLabels.toca_managed=="staging_reliability") | .name) // empty' /tmp/channels.json)"
+          WEBHOOK_CHANNEL="$(jq -r 'first(.notificationChannels[]? | select(.enabled==true and .type=="webhook_tokenauth" and .userLabels.toca_managed=="staging_reliability") | .name) // empty' /tmp/channels.json)"
+          test -n "$EMAIL_CHANNEL"
+          test -n "$WEBHOOK_CHANNEL"
+          printf 'email=%s\nwebhook=%s\n' "$EMAIL_CHANNEL" "$WEBHOOK_CHANNEL" >> "$GITHUB_OUTPUT"
+          rm -f /tmp/synthetic-permissions.json /tmp/synthetic-granted.json /tmp/channels.json
+          echo 'STAGING_SYNTHETIC_PREEXISTING_ROLES_AND_CHANNELS=PASS'
+
+      - name: Reconcile governed synthetic alert policy
+        id: alert
+        shell: bash
+        env:
+          EMAIL_CHANNEL: ${{ steps.channels.outputs.email }}
+          WEBHOOK_CHANNEL: ${{ steps.channels.outputs.webhook }}
+        run: |
+          set -euo pipefail
+          mkdir -p staging-synthetic-alert-evidence
+          TOKEN="$(gcloud auth print-access-token)"
+          API_ROOT="https://monitoring.googleapis.com/v3/projects/${PROJECT_ID}"
+          curl --fail --silent --show-error -H "Authorization: Bearer ${TOKEN}" "${API_ROOT}/alertPolicies?pageSize=100" > /tmp/alert-policies.json
+          POLICY_NAME="$(jq -r 'first(.alertPolicies[]? | select(.userLabels.toca_managed=="staging_reliability" and .userLabels.alert_role=="synthetic_delivery") | .name) // empty' /tmp/alert-policies.json)"
+          EXPECTED_FILTER="logName=\"projects/${PROJECT_ID}/logs/${SYNTHETIC_LOG_ID}\" AND jsonPayload.marker=\"${SYNTHETIC_MARKER}\""
+          if [[ -z "$POLICY_NAME" ]]; then
+            jq -n --arg filter "$EXPECTED_FILTER" --arg email "$EMAIL_CHANNEL" --arg webhook "$WEBHOOK_CHANNEL" '{displayName:"TOCA Next Staging - Synthetic Reliability Delivery",combiner:"OR",enabled:true,userLabels:{toca_managed:"staging_reliability",alert_role:"synthetic_delivery"},documentation:{content:"Synthetic, non-destructive staging-only notification delivery gate.",mimeType:"text/markdown"},conditions:[{displayName:"TOCA staging synthetic log marker",conditionMatchedLog:{filter:$filter}}],notificationChannels:[$email,$webhook],alertStrategy:{notificationRateLimit:{period:"300s"},autoClose:"1800s"}}' > /tmp/alert-policy-create.json
+            CREATE_HTTP="$(curl --silent --show-error --output /tmp/alert-policy-created.json --write-out '%{http_code}' -X POST -H "Authorization: Bearer ${TOKEN}" -H 'Content-Type: application/json' --data-binary @/tmp/alert-policy-create.json "${API_ROOT}/alertPolicies")"
+            test "$CREATE_HTTP" = 200
+            POLICY_NAME="$(jq -r '.name // empty' /tmp/alert-policy-created.json)"
+          fi
+          test -n "$POLICY_NAME"
+          curl --fail --silent --show-error -H "Authorization: Bearer ${TOKEN}" "https://monitoring.googleapis.com/v3/${POLICY_NAME}" > /tmp/alert-policy-readback.json
+          unset TOKEN
+          jq -e --arg filter "$EXPECTED_FILTER" --arg email "$EMAIL_CHANNEL" --arg webhook "$WEBHOOK_CHANNEL" '.enabled == true and .combiner == "OR" and .userLabels.toca_managed == "staging_reliability" and .userLabels.alert_role == "synthetic_delivery" and (.conditions | length) == 1 and .conditions[0].conditionMatchedLog.filter == $filter and (.notificationChannels | sort) == ([$email,$webhook] | sort) and .alertStrategy.notificationRateLimit.period == "300s" and .alertStrategy.autoClose == "1800s"' /tmp/alert-policy-readback.json >/dev/null
+          jq '{name,displayName,enabled,userLabels,conditions:[.conditions[] | {displayName,conditionMatchedLog}],notificationChannels,alertStrategy}' /tmp/alert-policy-readback.json > staging-synthetic-alert-evidence/alert-policy-sanitized.json
+          rm -f /tmp/alert-policies.json /tmp/alert-policy-create.json /tmp/alert-policy-created.json /tmp/alert-policy-readback.json
+          echo "policy_name=$POLICY_NAME" >> "$GITHUB_OUTPUT"
+          echo 'STAGING_SYNTHETIC_ALERT_POLICY=PASS'
+
+      - name: Emit unique synthetic staging signal
+        id: signal
+        shell: bash
+        env:
+          POLICY_NAME: ${{ steps.alert.outputs.policy_name }}
+        run: |
+          set -euo pipefail
+          RUN_MARKER="${SYNTHETIC_MARKER}:run:${GITHUB_RUN_ID}:sha:${GITHUB_SHA}"
+          gcloud logging write "$SYNTHETIC_LOG_ID" "{\"marker\":\"${SYNTHETIC_MARKER}\",\"runMarker\":\"${RUN_MARKER}\",\"githubRunId\":\"${GITHUB_RUN_ID}\",\"githubSha\":\"${GITHUB_SHA}\",\"alertPolicy\":\"${POLICY_NAME}\"}" --payload-type=json --severity=WARNING --project="$PROJECT_ID"
+          FOUND=0
+          for attempt in $(seq 1 18); do
+            COUNT="$(gcloud logging read "logName=\"projects/${PROJECT_ID}/logs/${SYNTHETIC_LOG_ID}\" AND jsonPayload.runMarker=\"${RUN_MARKER}\"" --project="$PROJECT_ID" --freshness=15m --limit=5 --format='value(insertId)' | wc -l | tr -d ' ')"
+            if [[ "$COUNT" -ge 1 ]]; then FOUND=1; break; fi
+            sleep 5
+          done
+          test "$FOUND" = 1
+          echo "run_marker=$RUN_MARKER" >> "$GITHUB_OUTPUT"
+          echo 'STAGING_SYNTHETIC_SIGNAL_INGESTED=PASS'
+
+      - name: Persist sanitized synthetic firing evidence
+        shell: bash
+        env:
+          POLICY_NAME: ${{ steps.alert.outputs.policy_name }}
+          RUN_MARKER: ${{ steps.signal.outputs.run_marker }}
+          EMAIL_CHANNEL: ${{ steps.channels.outputs.email }}
+          WEBHOOK_CHANNEL: ${{ steps.channels.outputs.webhook }}
+          POLICY_SHA256: ${{ inputs.expected_policy_sha256 }}
+        run: |
+          set -euo pipefail
+          jq -n --arg project "$PROJECT_ID" --arg projectNumber "$PROJECT_NUMBER" --arg operator "$STAGING_OPERATOR_SA" --arg githubRunId "$GITHUB_RUN_ID" --arg githubSha "$GITHUB_SHA" --arg policySha256 "$POLICY_SHA256" --arg policyName "$POLICY_NAME" --arg runMarker "$RUN_MARKER" --arg emailChannel "$EMAIL_CHANNEL" --arg webhookChannel "$WEBHOOK_CHANNEL" '{schemaVersion:"toca.staging.synthetic-alert.evidence.v2",project:$project,projectNumber:$projectNumber,executionEnvironment:"staging",operator:$operator,githubRunId:$githubRunId,githubSha:$githubSha,policySha256:$policySha256,alertPolicy:{name:$policyName,enabled:true},syntheticSignal:{runMarker:$runMarker,ingested:true},notificationChannels:[$emailChannel,$webhookChannel],productionAccess:false,productionMutation:false,providerMutation:false,databaseMutation:false,backupMutation:false,drRestore:false,trafficMutation:false,cloudRunMutation:false,secretMutation:false,iamMutation:false,deliveryReadbackExecuted:false,result:"FIRING_SIGNAL_EMITTED_WAITING_FOR_DELIVERY_READBACK"}' > staging-synthetic-alert-evidence/manifest.json
+          sha256sum staging-synthetic-alert-evidence/* > staging-synthetic-alert-evidence/SHA256SUMS
+          echo 'STAGING_SYNTHETIC_ALERT_SIGNAL=EMITTED'
+
+      - name: Upload synthetic firing evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: staging-synthetic-alert-${{ github.run_id }}
+          path: staging-synthetic-alert-evidence
+          if-no-files-found: error
+          retention-days: 90

@@ -1,0 +1,110 @@
+name: Marketing Publish Now
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - control/marketing-publish-now-command.json
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: marketing-instagram-publish-now
+  cancel-in-progress: false
+
+env:
+  PROJECT_ID: toca-mcp-production
+  REGION: southamerica-east1
+  REPOSITORY: toca-mcp
+  RUNTIME_SERVICE_ACCOUNT: toca-mcp-runtime@toca-mcp-production.iam.gserviceaccount.com
+  DEPLOY_SERVICE_ACCOUNT: toca-mcp-deployer@toca-mcp-production.iam.gserviceaccount.com
+  WORKLOAD_IDENTITY_PROVIDER: projects/990081828836/locations/global/workloadIdentityPools/github/providers/github-toca-mcp
+  CLOUD_SQL_INSTANCE: toca-mcp-production:southamerica-east1:toca-mcp-db
+  DATABASE_SECRET_ID: toca-database-url
+  TOKEN_SECRET_ID: toca-meta-oauth-token
+  PUBLICATION_ASSET_BUCKET: toca-mcp-publication-assets
+  PREPARE_JOB_NAME: toca-marketing-publish-now-prepare
+  EXECUTE_JOB_NAME: toca-marketing-publish-now-execute
+  INSTAGRAM_ACCOUNT_ID: '17841402033495654'
+  REDIRECT_URI: https://toca-meta-oauth-staging-990081828836.southamerica-east1.run.app/oauth/meta/callback
+  REQUIRED_CTA: 'Ingressos limitados! garanta o seu pelo link na bio.'
+
+jobs:
+  publish-now:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Read and classify publish-now command
+        id: command
+        shell: bash
+        run: |
+          set -euo pipefail
+          COMMAND=control/marketing-publish-now-command.json
+          jq -e '.schemaVersion == 1 and (.action | IN("NOOP", "PUBLISH_NOW"))' "$COMMAND" >/dev/null
+          echo "action=$(jq -r .action "$COMMAND")" >> "$GITHUB_OUTPUT"
+          if [ "$(jq -r .action "$COMMAND")" = "PUBLISH_NOW" ]; then
+            jq -e '.targetCodeSha | test("^[a-f0-9]{40}$")' "$COMMAND" >/dev/null
+            echo "target_code_sha=$(jq -r .targetCodeSha "$COMMAND")" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify deterministic brand binding
+        if: steps.command.outputs.action == 'PUBLISH_NOW'
+        run: node scripts/check-publish-now-brand-determinism.mjs
+
+      - name: Verify rights clearance gate
+        if: steps.command.outputs.action == 'PUBLISH_NOW'
+        run: node scripts/check-publish-now-rights-clearance.mjs
+
+      - name: Authenticate to Google Cloud and Drive
+        if: steps.command.outputs.action == 'PUBLISH_NOW'
+        id: auth
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        with:
+          workload_identity_provider: ${{ env.WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.DEPLOY_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/drive.readonly
+
+      - if: steps.command.outputs.action == 'PUBLISH_NOW'
+        uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
+
+      - name: Bind execution tree to audited code snapshot
+        if: steps.command.outputs.action == 'PUBLISH_NOW'
+        shell: bash
+        env:
+          TARGET_CODE_SHA: ${{ steps.command.outputs.target_code_sha }}
+        run: |
+          set -euo pipefail
+          cp control/marketing-publish-now-command.json /tmp/marketing-publish-now-command.json
+          git cat-file -e "${TARGET_CODE_SHA}^{commit}"
+          git checkout --detach "$TARGET_CODE_SHA"
+          test "$(git rev-parse HEAD)" = "$TARGET_CODE_SHA"
+          cp /tmp/marketing-publish-now-command.json control/marketing-publish-now-command.json
+          echo "AUDITED_CODE_SHA=$TARGET_CODE_SHA" >> "$GITHUB_ENV"
+
+      - name: Execute hardened publish-now lane
+        if: steps.command.outputs.action == 'PUBLISH_NOW'
+        shell: bash
+        env:
+          GOOGLE_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$AUDITED_CODE_SHA"
+          GITHUB_SHA="$AUDITED_CODE_SHA" bash scripts/marketing-publish-now-fixed.sh
+
+      - name: Upload immutable publication and reconciliation evidence
+        if: always() && steps.command.outputs.action == 'PUBLISH_NOW'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: marketing-publish-now-${{ github.run_id }}-${{ github.run_attempt }}
+          path: marketing-publish-now-*.json
+          if-no-files-found: warn
+          retention-days: 90
