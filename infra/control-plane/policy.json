@@ -1,0 +1,174 @@
+{
+  "version": 10,
+  "projectId": "toca-mcp-production",
+  "region": "southamerica-east1",
+  "adminServiceAccount": "toca-mcp-infra-admin@toca-mcp-production.iam.gserviceaccount.com",
+  "runtimeServiceAccount": "toca-mcp-runtime@toca-mcp-production.iam.gserviceaccount.com",
+  "allowedOperations": {
+    "reconcile-publication-assets-bucket": {
+      "resourceType": "gcs-bucket",
+      "resourceName": "toca-mcp-publication-assets",
+      "publicRead": false,
+      "deliveryMode": "signed-url",
+      "runtimeRoles": ["roles/storage.objectCreator", "roles/storage.objectViewer"],
+      "lifecycleDeleteAgeDays": 7,
+      "uniformBucketLevelAccess": true
+    },
+    "grant-staging-verification-readers": {
+      "resourceType": "gcp-project-iam",
+      "projectId": "toca-mcp-next-staging",
+      "projectNumber": "729069789107",
+      "principal": "serviceAccount:toca-next-stg-deployer@toca-mcp-next-staging.iam.gserviceaccount.com",
+      "allowedRoles": ["roles/cloudsql.viewer", "roles/monitoring.viewer"],
+      "verification": {
+        "cloudSqlBackupRead": true,
+        "monitoringConfigurationRead": true
+      },
+      "forbid": {
+        "productionMutation": true,
+        "providerMutation": true,
+        "destructiveOperations": true,
+        "projectOwner": true,
+        "projectEditor": true,
+        "serviceAccountKeys": true
+      }
+    },
+    "optimize-cloud-sql-cost": {
+      "resourceType": "cloud-sql-instance",
+      "resourceName": "toca-mcp-db",
+      "databaseVersion": "POSTGRES_18",
+      "requireRecentSuccessfulBackupHours": 36,
+      "originalSource": {
+        "edition": "ENTERPRISE_PLUS",
+        "availabilityType": "REGIONAL",
+        "tier": "db-perf-optimized-N-8",
+        "dataDiskType": "PD_SSD",
+        "dataDiskSizeGb": 250
+      },
+      "storageShrink": {
+        "enabled": true,
+        "completed": true,
+        "sourceSizeGb": 250,
+        "providerMinimalTargetSizeGb": 56,
+        "reserveBufferGb": 100,
+        "targetSizeGb": 156,
+        "autoIncreaseHeadroomGb": 50,
+        "autoIncreaseLimitGb": 206,
+        "completedProviderRunId": 31844320778,
+        "completedAt": "2026-08-14T22:01:48Z",
+        "mustRunBeforeSharedCore": true
+      },
+      "allowedResumeStates": [
+        {
+          "name": "STORAGE_SHRUNK",
+          "edition": "ENTERPRISE_PLUS",
+          "availabilityType": "REGIONAL",
+          "tier": "db-perf-optimized-N-8",
+          "dataDiskSizeGb": 156
+        },
+        {
+          "name": "HA_DISABLED",
+          "edition": "ENTERPRISE_PLUS",
+          "availabilityType": "ZONAL",
+          "tier": "db-perf-optimized-N-8",
+          "dataDiskSizeGb": 156
+        },
+        {
+          "name": "EDITION_TIER_DOWNGRADED",
+          "edition": "ENTERPRISE",
+          "availabilityType": "ZONAL",
+          "tier": "db-g1-small",
+          "dataDiskSizeGb": 156
+        }
+      ],
+      "target": {
+        "edition": "ENTERPRISE",
+        "availabilityType": "ZONAL",
+        "tier": "db-g1-small",
+        "dataDiskType": "PD_SSD",
+        "dataDiskSizeGb": 156,
+        "storageAutoIncreaseLimitGb": 206,
+        "retainedBackups": 7,
+        "transactionLogRetentionDays": 7
+      },
+      "preserve": {
+        "databaseVersion": true,
+        "dataDiskType": true,
+        "deletionProtection": true,
+        "automatedBackups": true,
+        "pointInTimeRecovery": true,
+        "storageAutoResize": true
+      },
+      "forbid": {
+        "instanceDelete": true,
+        "databaseDelete": true,
+        "backupDelete": true,
+        "userMutation": true,
+        "sslMutation": true,
+        "iamMutation": true,
+        "billingMutation": true,
+        "secondStorageShrink": true,
+        "unguardedDiskShrink": true
+      }
+    }
+  },
+  "activeRuntime": {
+    "tocaManagedInstagramScheduler": {
+      "resourceType": "cloud-run-service",
+      "resourceName": "toca-managed-instagram-daemon",
+      "runtimeServiceAccount": "toca-mcp-runtime@toca-mcp-production.iam.gserviceaccount.com",
+      "private": true,
+      "minInstances": 0,
+      "maxInstances": 1,
+      "concurrency": 1,
+      "cpuThrottling": true,
+      "requestBasedBilling": true,
+      "triggerMode": "cloud-scheduler-http",
+      "globalSchedulerJob": {
+        "name": "toca-managed-instagram-tick",
+        "schedule": "* * * * *",
+        "timezone": "America/Bahia",
+        "endpoint": "/tick",
+        "oidcServiceAccount": "toca-mcp-runtime@toca-mcp-production.iam.gserviceaccount.com",
+        "maxRetryAttempts": 0
+      },
+      "schedulerBackend": "postgresql",
+      "scheduleTransport": "protected-mcp",
+      "contentPayloadInInfrastructureTimer": false,
+      "legacyHeartbeatSuperseded": true
+    },
+    "mcpProduction": {
+      "resourceType": "cloud-run-service",
+      "resourceName": "toca-mcp-production",
+      "runtimeServiceAccount": "toca-mcp-runtime@toca-mcp-production.iam.gserviceaccount.com",
+      "private": true,
+      "minInstances": 0,
+      "maxInstances": 1,
+      "cpuThrottling": true,
+      "requestBasedBilling": true
+    }
+  },
+  "costPrinciples": {
+    "preserveCorrectnessBeforeSavings": true,
+    "scaleToZeroWhenNoBackgroundCpuIsRequired": true,
+    "singleGlobalMinuteTriggerOnly": true,
+    "cloudSqlSharedCoreFloor": "db-g1-small",
+    "cloudSqlStorageSafetyBufferGb": 100,
+    "cloudSqlBackupRetentionDays": 7,
+    "cloudSqlTransactionLogRetentionDays": 7
+  },
+  "forbidden": {
+    "projectOwner": true,
+    "projectEditor": true,
+    "serviceAccountKeys": true,
+    "bucketDelete": true,
+    "arbitraryGcloud": true,
+    "runtimePrivilegeEscalation": true,
+    "publicBucketIam": true,
+    "perContentSchedulerJobs": true,
+    "legacyHeartbeatRecreation": true,
+    "alwaysOnSchedulerPolling": true,
+    "unboundedCloudRunScaling": true,
+    "deployAsSchedulingTransport": true
+  }
+}
