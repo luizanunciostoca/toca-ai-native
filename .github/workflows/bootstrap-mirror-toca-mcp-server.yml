@@ -1,0 +1,51 @@
+name: Bootstrap mirror from toca-mcp-server
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Mirror all source branches and tags
+        env:
+          DESTINATION_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXPECTED_SOURCE_MAIN: cc82d4caca3ce19241baf0fbec04e4c690239a8b
+        run: |
+          set -euo pipefail
+
+          SOURCE_URL="https://github.com/luizanunciostoca/toca-mcp-server.git"
+          DESTINATION_URL="https://x-access-token:${DESTINATION_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+
+          git clone --mirror "${SOURCE_URL}" source.git
+          cd source.git
+
+          ACTUAL_SOURCE_MAIN="$(git rev-parse refs/heads/main)"
+          if [ "${ACTUAL_SOURCE_MAIN}" != "${EXPECTED_SOURCE_MAIN}" ]; then
+            echo "Source main moved: expected ${EXPECTED_SOURCE_MAIN}, got ${ACTUAL_SOURCE_MAIN}. Failing closed."
+            exit 1
+          fi
+
+          git push --force "${DESTINATION_URL}" 'refs/heads/*:refs/heads/*'
+
+          if git for-each-ref --format='%(refname)' refs/tags | grep -q '^refs/tags/'; then
+            git push --force "${DESTINATION_URL}" 'refs/tags/*:refs/tags/*'
+          fi
+
+          if git for-each-ref --format='%(refname)' refs/notes | grep -q '^refs/notes/'; then
+            git push --force "${DESTINATION_URL}" 'refs/notes/*:refs/notes/*'
+          fi
+
+          REMOTE_MAIN="$(git ls-remote "${DESTINATION_URL}" refs/heads/main | awk '{print $1}')"
+          if [ "${REMOTE_MAIN}" != "${ACTUAL_SOURCE_MAIN}" ]; then
+            echo "Destination verification failed: ${REMOTE_MAIN} != ${ACTUAL_SOURCE_MAIN}"
+            exit 1
+          fi
+
+          echo "MIRROR_COMPLETE_SOURCE_MAIN=${ACTUAL_SOURCE_MAIN}"
