@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Mirror all source branches and tags
+      - name: Copy exact source snapshot except workflow files
         env:
           DESTINATION_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EXPECTED_SOURCE_MAIN: cc82d4caca3ce19241baf0fbec04e4c690239a8b
@@ -23,29 +23,38 @@ jobs:
           SOURCE_URL="https://github.com/luizanunciostoca/toca-mcp-server.git"
           DESTINATION_URL="https://x-access-token:${DESTINATION_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
 
-          git clone --mirror "${SOURCE_URL}" source.git
-          cd source.git
-
-          ACTUAL_SOURCE_MAIN="$(git rev-parse refs/heads/main)"
+          git clone "${SOURCE_URL}" source
+          ACTUAL_SOURCE_MAIN="$(git -C source rev-parse HEAD)"
           if [ "${ACTUAL_SOURCE_MAIN}" != "${EXPECTED_SOURCE_MAIN}" ]; then
             echo "Source main moved: expected ${EXPECTED_SOURCE_MAIN}, got ${ACTUAL_SOURCE_MAIN}. Failing closed."
             exit 1
           fi
 
-          git push --force "${DESTINATION_URL}" 'refs/heads/*:refs/heads/*'
+          git clone "${DESTINATION_URL}" destination
 
-          if git for-each-ref --format='%(refname)' refs/tags | grep -q '^refs/tags/'; then
-            git push --force "${DESTINATION_URL}" 'refs/tags/*:refs/tags/*'
+          rsync -a --delete \
+            --exclude='.git/' \
+            --exclude='.github/workflows/' \
+            source/ destination/
+
+          cd destination
+          git config user.name "TOCA AI Native Migration"
+          git config user.email "actions@users.noreply.github.com"
+
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No non-workflow changes required."
+          else
+            git commit -m "chore: copy toca-mcp-server snapshot cc82d4c"
+            git push origin HEAD:main
           fi
 
-          if git for-each-ref --format='%(refname)' refs/notes | grep -q '^refs/notes/'; then
-            git push --force "${DESTINATION_URL}" 'refs/notes/*:refs/notes/*'
-          fi
+          SOURCE_INDEX="$(git -C ../source ls-files -s | grep -v '^[^[:space:]]*[[:space:]][^[:space:]]*[[:space:]][^[:space:]]*[[:space:]]\.github/workflows/' | sha256sum | awk '{print $1}')"
+          DEST_INDEX="$(git ls-files -s | grep -v '^[^[:space:]]*[[:space:]][^[:space:]]*[[:space:]][^[:space:]]*[[:space:]]\.github/workflows/' | sha256sum | awk '{print $1}')"
 
-          REMOTE_MAIN="$(git ls-remote "${DESTINATION_URL}" refs/heads/main | awk '{print $1}')"
-          if [ "${REMOTE_MAIN}" != "${ACTUAL_SOURCE_MAIN}" ]; then
-            echo "Destination verification failed: ${REMOTE_MAIN} != ${ACTUAL_SOURCE_MAIN}"
+          if [ "${SOURCE_INDEX}" != "${DEST_INDEX}" ]; then
+            echo "Non-workflow snapshot verification failed: ${SOURCE_INDEX} != ${DEST_INDEX}"
             exit 1
           fi
 
-          echo "MIRROR_COMPLETE_SOURCE_MAIN=${ACTUAL_SOURCE_MAIN}"
+          echo "NON_WORKFLOW_SNAPSHOT_VERIFIED=${EXPECTED_SOURCE_MAIN}"
